@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="it" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="format-detection" content="telephone=no">
+  <title>STOKLY</title>
+  <meta name="description" content="Inventario, annunci e profitti per chi rivende l’usato. Gratis, senza account, funziona offline.">
+  <meta name="theme-color" content="#edf0f5">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="STOKLY">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="boot.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="app">
+    <div class="boot">
+      <img src="icon.svg" alt="" width="72" height="72">
+      <p>STOKLY</p>
+    </div>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
+  <noscript><p class="noscript">Per usare STOKLY serve JavaScript: attivalo nelle impostazioni del browser.</p></noscript>
+</body>
+</html>

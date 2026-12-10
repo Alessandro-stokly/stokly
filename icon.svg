@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="STOKLY">
+  <defs>
+    <linearGradient id="notte" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#2c4575"/>
+      <stop offset="1" stop-color="#15213d"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#notte)"/>
+  <rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#fff" stroke-opacity="0.14" stroke-width="2"/>
+  <g fill="#fff">
+    <path d="M198 112H378a14 14 0 0 1 14 14V178a14 14 0 0 1-14 14H198a40 40 0 0 1 0-80z"/>
+    <rect x="136" y="216" width="240" height="80" rx="40"/>
+    <path d="M134 320H314a40 40 0 0 1 0 80H134a14 14 0 0 1-14-14V334a14 14 0 0 1 14-14z"/>
+  </g>
+</svg>
