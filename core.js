@@ -2,7 +2,13 @@
 // Le funzioni di questo file non toccano né la pagina né il database:
 // ricevono dei valori e restituiscono un risultato.
 
-export const APP_VERSION = '1.0.0';
+// La versione ha un'unica fonte: release.js (generato da tools/build-release.mjs).
+// Il valore dopo «??» serve solo ai test fuori dal browser ed è controllato da tools/check-release.mjs.
+export const APP_VERSION = globalThis.STOKLY_RELEASE?.version ?? '2.0.0';
+export const APP_BUILD = globalThis.STOKLY_RELEASE?.build ?? 'sviluppo';
+
+// Versione dello schema dei dati salvati (non coincide con la versione dell'app).
+export const DATA_SCHEMA_VERSION = 2;
 
 /* ------------------------------------------------------------------ */
 /* Elenchi                                                             */
@@ -71,9 +77,21 @@ export const DEFAULT_PREFS = Object.freeze({
   marketplace: '',
   targetProfitCents: 1000,
   backupReminderDays: 7,
+  backupReminderChanges: 20, // promemoria anche dopo tanti salvataggi senza backup (0 = spento)
+  changesSinceBackup: 0,
   lastBackupAt: null,
+  lastBackupIncludedPhotos: null, // l'ultimo backup conteneva le foto? (null = mai fatto)
   lastChangeAt: null,
 });
+
+// Da dove arrivano i costi di acquisto di una vendita (vedi saleCostBasis).
+export const COST_SOURCES = [
+  { id: 'registrato', label: 'Costi registrati', short: 'Verificato' },
+  { id: 'ricostruito', label: 'Costi ricostruiti', short: 'Ricostruito' },
+  { id: 'stimato', label: 'Costi stimati', short: 'Stimato' },
+  { id: 'non-disponibile', label: 'Costi non disponibili', short: 'Non disponibile' },
+];
+export const isVerifiedCost = (source) => source === 'registrato';
 
 export const labelOf = (list, id) => list.find((item) => item.id === id)?.label ?? '';
 export const currencySymbol = (id) => CURRENCIES.find((c) => c.id === id)?.symbol ?? id;
@@ -259,16 +277,24 @@ export function chartMonthKeys(period, saleDates, today = todayISO()) {
 export const commissionFor = (priceCents, percent = 0, fixedCents = 0) =>
   Math.round((priceCents * percent) / 100) + fixedCents;
 
-// Profitto netto = vendita − acquisto − spese di acquisto − commissioni − spedizione − altre spese
+// Per ogni vendita:
+//   profitto lordo     = prezzo di vendita − (acquisto + spese di acquisto)
+//   costi di vendita   = commissioni + spedizione + altre spese
+//   profitto vendita   = profitto lordo − costi di vendita   (campo netCents)
+// Le spese generali (sezione «Spese») non appartengono a una vendita: si sottraggono solo nei totali.
 export function profitBreakdown({
   salePriceCents = 0, purchasePriceCents = 0, purchaseFeesCents = 0,
   feesCents = 0, shippingCents = 0, otherCents = 0,
 }) {
-  const totalCostCents = purchasePriceCents + purchaseFeesCents + feesCents + shippingCents + otherCents;
+  const costOfGoodsCents = purchasePriceCents + purchaseFeesCents;
+  const sellingCostsCents = feesCents + shippingCents + otherCents;
+  const totalCostCents = costOfGoodsCents + sellingCostsCents;
+  const grossCents = salePriceCents - costOfGoodsCents;
   const netCents = salePriceCents - totalCostCents;
   return {
     salePriceCents, purchasePriceCents, purchaseFeesCents, feesCents, shippingCents, otherCents,
-    totalCostCents,
+    costOfGoodsCents, sellingCostsCents, totalCostCents,
+    grossCents,
     netCents,
     margin: salePriceCents > 0 ? netCents / salePriceCents : null, // sul ricavo
     roi: totalCostCents > 0 ? netCents / totalCostCents : null, // sul costo totale sostenuto
@@ -302,15 +328,44 @@ export function recommendedPrice({ costCents, feePercent, feeFixedCents, targetC
   return Math.ceil(list / 100) * 100;
 }
 
-export function saleResult(sale, product) {
-  return profitBreakdown({
-    salePriceCents: sale.salePriceCents,
+// Costi di acquisto da usare per una vendita.
+// Dalla 2.0 ogni vendita porta con sé i costi del momento in cui è stata registrata:
+// modificare l'articolo dopo non cambia il profitto del passato.
+// Una vendita senza questi campi (scritta da una versione vecchia) usa i costi attuali dell'articolo
+// e viene segnata come «stimato».
+export function saleCostBasis(sale, product) {
+  const source = sale.costSource;
+  if (COST_SOURCES.some((s) => s.id === source)) {
+    const known = source !== 'non-disponibile';
+    return {
+      purchasePriceCents: known ? sale.purchasePriceCents ?? 0 : 0,
+      purchaseFeesCents: known ? sale.purchaseFeesCents ?? 0 : 0,
+      source,
+      known,
+    };
+  }
+  return {
     purchasePriceCents: product?.purchasePriceCents ?? 0,
     purchaseFeesCents: product?.purchaseFeesCents ?? 0,
-    feesCents: sale.feesCents,
-    shippingCents: sale.shippingCents,
-    otherCents: sale.otherCents,
-  });
+    source: product ? 'stimato' : 'non-disponibile',
+    known: Boolean(product),
+  };
+}
+
+export function saleResult(sale, product) {
+  const basis = saleCostBasis(sale, product);
+  return {
+    ...profitBreakdown({
+      salePriceCents: sale.salePriceCents,
+      purchasePriceCents: basis.purchasePriceCents,
+      purchaseFeesCents: basis.purchaseFeesCents,
+      feesCents: sale.feesCents,
+      shippingCents: sale.shippingCents,
+      otherCents: sale.otherCents,
+    }),
+    costSource: basis.source,
+    costKnown: basis.known,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -328,18 +383,27 @@ export function joinSales(sales, products) {
     .sort((a, b) => b.sale.date.localeCompare(a.sale.date) || (b.sale.createdAt || '').localeCompare(a.sale.createdAt || ''));
 }
 
+// Totali delle vendite. profitCents = profitto delle vendite (dopo i costi di vendita,
+// prima delle spese generali: quelle si sottraggono in economics.js → aggregate).
 export function summarize(rows) {
   const revenueCents = sum(rows, (r) => r.result.salePriceCents);
-  const profitCents = sum(rows, (r) => r.result.netCents);
-  const costCents = sum(rows, (r) => r.result.totalCostCents);
+  const costOfGoodsCents = sum(rows, (r) => r.result.costOfGoodsCents);
+  const sellingCostsCents = sum(rows, (r) => r.result.sellingCostsCents);
+  const grossCents = revenueCents - costOfGoodsCents;
+  const profitCents = grossCents - sellingCostsCents;
+  const costCents = costOfGoodsCents + sellingCostsCents;
   return {
     count: rows.length,
     revenueCents,
+    costOfGoodsCents,
+    sellingCostsCents,
+    grossCents,
     profitCents,
     costCents,
     margin: revenueCents > 0 ? profitCents / revenueCents : null,
     roi: costCents > 0 ? profitCents / costCents : null,
     averageProfitCents: rows.length ? Math.round(profitCents / rows.length) : null,
+    unverifiedCount: rows.filter((r) => !isVerifiedCost(r.result.costSource)).length,
   };
 }
 
@@ -350,7 +414,9 @@ export function inventorySnapshot(products) {
     count: available.length,
     listed: available.filter((p) => p.status === 'pubblicato').length,
     toList: available.filter((p) => p.status === 'da-pubblicare').length,
-    valueCents: sum(available, costOf),
+    valueCents: sum(available, costOf), // = capitale investito (costo degli articoli ancora disponibili)
+    capitalCents: sum(available, costOf),
+    pricedCostCents: sum(priced, costOf),
     expectedRevenueCents: sum(priced, (p) => p.expectedPriceCents),
     expectedProfitCents: sum(priced, (p) => p.expectedPriceCents - costOf(p)),
     pricedCount: priced.length,
@@ -365,6 +431,7 @@ export function monthlySeries(rows, keys) {
       key,
       count: inMonth.length,
       revenueCents: sum(inMonth, (r) => r.result.salePriceCents),
+      grossCents: sum(inMonth, (r) => r.result.grossCents),
       profitCents: sum(inMonth, (r) => r.result.netCents),
     };
   });
@@ -410,14 +477,78 @@ export function countLabel(count, singular, plural) {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+/** Esegue `fn` solo dopo `wait` ms senza nuove chiamate (ricerca mentre si scrive). `.flush()` la esegue subito, `.cancel()` la annulla. */
+export function debounce(fn, wait = 150) {
+  let timer = null;
+  let pending = null;
+  const run = () => {
+    timer = null;
+    const args = pending;
+    pending = null;
+    if (args) fn(...args);
+  };
+  const debounced = (...args) => {
+    pending = args;
+    clearTimeout(timer);
+    timer = setTimeout(run, wait);
+  };
+  debounced.flush = () => { clearTimeout(timer); run(); };
+  debounced.cancel = () => { clearTimeout(timer); timer = null; pending = null; };
+  return debounced;
+}
+
+export const capitalize = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : '');
+
+/* ------------------------------------------------------------------ */
+/* Errori: all'utente arrivano solo frasi scritte per lui               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Errore con un messaggio pensato per chi usa l'app: l'interfaccia lo mostra così com'è.
+ * Qualunque altro errore (del browser, di un bug) è «tecnico»: all'utente si mostra un testo generico
+ * e il dettaglio resta nel registro del browser (console), per chi aiuta a risolvere.
+ */
+export class UserError extends Error {
+  constructor(message, cause) {
+    super(message);
+    this.name = 'UserError';
+    this.userFacing = true;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+export const GENERIC_PROBLEM = 'Qualcosa non ha funzionato. Riprova; se succede ancora, chiudi e riapri STOKLY.';
+
+/** Il testo da mostrare per un errore: il suo messaggio se è scritto per l'utente, altrimenti quello generico. */
+export const userMessage = (error) => (error?.userFacing === true && typeof error.message === 'string' && error.message.trim()
+  ? error.message
+  : GENERIC_PROBLEM);
+
+// Il testo di ricerca di un articolo si normalizza una volta sola. I record non si modificano sul posto:
+// dopo ogni salvataggio arrivano oggetti nuovi, quindi la copia in memoria non resta mai vecchia.
+const searchTexts = new WeakMap();
+const lastQuery = { raw: null, words: [] };
+
+const searchTextOf = (product) => {
+  let text = searchTexts.get(product);
+  if (text === undefined) {
+    text = normalizeText([
+      product.name, product.brand, product.size, product.color, product.marketplace,
+      product.description, product.defects, labelOf(CATEGORIES, product.category),
+    ].join(' '));
+    searchTexts.set(product, text);
+  }
+  return text;
+};
+
 export function matchesSearch(product, query) {
-  const words = normalizeText(query).split(' ').filter(Boolean);
-  if (!words.length) return true;
-  const haystack = normalizeText([
-    product.name, product.brand, product.size, product.color, product.marketplace,
-    product.description, product.defects, labelOf(CATEGORIES, product.category),
-  ].join(' '));
-  return words.every((word) => haystack.includes(word));
+  if (query !== lastQuery.raw) { // la ricerca si divide in parole una volta per testo digitato, non una volta per articolo
+    lastQuery.raw = query;
+    lastQuery.words = normalizeText(query).split(' ').filter(Boolean);
+  }
+  if (!lastQuery.words.length) return true;
+  const text = searchTextOf(product);
+  return lastQuery.words.every((word) => text.includes(word));
 }
 
 export function findDuplicate(products, candidate) {
@@ -442,7 +573,7 @@ export function csvCell(value) {
 export const toCSV = (headers, rows) =>
   `﻿${[headers, ...rows].map((row) => row.map(csvCell).join(';')).join('\r\n')}\r\n`;
 
-const csvMoney = (cents) => (cents === null || cents === undefined ? '' : (cents / 100).toFixed(2).replace('.', ','));
+const csvMoney = centsToInput; // stesso formato dei campi: 12,50 (vuoto se manca)
 const csvPercent = (ratio) => (ratio === null ? '' : (ratio * 100).toFixed(1).replace('.', ','));
 
 export function salesCSV(rows, currency) {

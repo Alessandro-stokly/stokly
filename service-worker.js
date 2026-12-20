@@ -4,37 +4,16 @@
 // si apre anche senza rete. I tuoi dati NON stanno qui: stanno in IndexedDB, che
 // questo file non tocca mai, nemmeno durante un aggiornamento.
 //
-// Per pubblicare una nuova versione: cambia VERSION qui sotto e APP_VERSION in
-// core.js con lo stesso numero. Il browser si accorge della differenza e propone
-// «Aggiorna» all'utente.
+// Versione ed elenco dei file arrivano da release.js, che si genera con
+// «node tools/build-release.mjs» (non va modificato a mano). Poiché questo file
+// lo importa, ogni nuova release cambia anche il service worker e il browser
+// propone «Aggiorna»: non si può più dimenticare di cambiare il numero di versione.
 
-const VERSION = '1.0.0';
+importScripts('release.js');
+
+const { version: VERSION, build: BUILD, files: FILES } = self.STOKLY_RELEASE;
 const PREFIX = 'stokly-';
-const CACHE = `${PREFIX}static-${VERSION}`;
-
-// Se aggiungi un file all'app, aggiungilo anche qui.
-const FILES = [
-  './',
-  'index.html',
-  'offline.html',
-  'boot.js',
-  'styles.css',
-  'app.js',
-  'core.js',
-  'database.js',
-  'listing.js',
-  'demo.js',
-  'ui.js',
-  'views-main.js',
-  'views-tools.js',
-  'views-data.js',
-  'manifest.webmanifest',
-  'icon.svg',
-  'icon-192.png',
-  'icon-512.png',
-  'icon-maskable-512.png',
-  'apple-touch-icon.png',
-];
+const CACHE = `${PREFIX}static-${VERSION}-${BUILD}`;
 
 const SHELL = 'index.html';
 const OFFLINE_PAGE = 'offline.html';
