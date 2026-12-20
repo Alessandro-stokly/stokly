@@ -3,7 +3,7 @@
 // combinati con i dati scritti dall'utente. Stessi dati e stessa variante
 // producono sempre lo stesso testo. Se un dato manca, la frase non compare.
 
-import { CATEGORIES, labelOf } from './core.js';
+import { CATEGORIES, UserError, labelOf } from './core.js';
 
 export const LISTING_STYLES = [
   { id: 'professionale', label: 'Professionale' },
@@ -226,7 +226,7 @@ function buildHashtags(d) {
 
 export function generateListing(input, { style = 'professionale', variant = 0 } = {}) {
   const d = prepare(input);
-  if (!d.name) throw new Error('Inserisci il nome del prodotto.');
+  if (!d.name) throw new UserError('Inserisci il nome del prodotto.');
   const step = Math.abs(Math.trunc(variant)) % 9;
   const opening = step % 3;
   const closing = (step + Math.floor(step / 3)) % 3;

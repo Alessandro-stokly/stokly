@@ -1,11 +1,21 @@
 // STOKLY — avvio, navigazione e funzioni condivise.
 
-import { APP_VERSION, DEFAULT_PREFS } from './core.js';
+import { APP_VERSION, DEFAULT_PREFS, userMessage } from './core.js';
 import { DB_NAME, DEMO_DB_NAME, openDatabase } from './database.js';
-import { button, h, icon, initUI, local, logoMark, openDialog, showError, toast } from './ui.js';
-import { homeView, inventoryView, productDetailView, productFormView, saleFormView, salesView } from './views-main.js';
+import { exitDemo } from './actions.js';
+import { recoverInterruptedRestore } from './backup.js';
+import { Installer, currentEnvironment } from './install.js';
+import { createSafetyCopy } from './safety.js';
+import { button, confirmDialog, h, icon, initUI, local, logoMark, openDialog, showError, toast } from './ui.js';
+import { homeView } from './views-home.js';
+import { inventoryView, productDetailView } from './views-inventory.js';
+import { productFormView } from './views-product-form.js';
+import { saleFormView, salesView } from './views-sales.js';
 import { calculatorView, listingView, photoView, priceView } from './views-tools.js';
-import { exitDemo, expenseFormView, expensesView, moreView, reportsView, settingsView } from './views-data.js';
+import { expenseFormView, expensesView, moreView, reportsView } from './views-data.js';
+import { dashboardView } from './views-dashboard.js';
+import { forecastView } from './views-forecast.js';
+import { settingsView } from './views-settings.js';
 
 const ID = '([\\w-]+)';
 const route = (path, view, tab, title, sectionId = tab) => ({ pattern: new RegExp(`^${path}$`), view, tab, title, sectionId });
@@ -24,6 +34,8 @@ const ROUTES = [
   route('/calcolatore', calculatorView, 'altro', 'Calcolatore', 'calcolatore'),
   route('/prezzi', priceView, 'altro', 'Assistente prezzi', 'prezzi'),
   route('/foto', photoView, 'altro', 'Assistente foto', 'foto'),
+  route('/dashboard', dashboardView, 'altro', 'Dashboard', 'dashboard'),
+  route('/previsioni', forecastView, 'altro', 'Previsioni', 'previsioni'),
   route('/report', reportsView, 'altro', 'Report', 'report'),
   route('/spese', expensesView, 'altro', 'Spese', 'spese'),
   route('/spese/nuova', expenseFormView, 'altro', 'Nuova spesa', 'spese'),
@@ -48,6 +60,8 @@ const SIDEBAR = [
   ['calcolatore', 'calculator', 'Calcolatore'],
   ['prezzi', 'tag', 'Assistente prezzi'],
   ['foto', 'camera', 'Assistente foto'],
+  ['dashboard', 'dashboard', 'Dashboard'],
+  ['previsioni', 'trend', 'Previsioni'],
   ['report', 'chart', 'Report'],
   ['spese', 'wallet', 'Spese'],
   ['impostazioni', 'sliders', 'Impostazioni'],
@@ -55,17 +69,31 @@ const SIDEBAR = [
 
 let viewHost = null;
 let bannerHost = null;
+let announcer = null;
 let historyIndex = 0;
+let firstRender = true; // la prima schermata dell'app non sposta il focus
 let renderedHash = '';
 const scrollPositions = new Map();
 
+// Apre un archivio. Se i dati sono di una versione precedente di STOKLY, prima di aggiornarli salva una copia di sicurezza
+// (senza foto: l'aggiornamento non le tocca). Se la copia non riesce, i dati non vengono toccati.
+const openArchive = (name) => openDatabase(name, {
+  beforeMigrate: (database) => createSafetyCopy(database, 'migrazione', { includePhotos: false }),
+});
+
+const env = currentEnvironment();
+
 const app = {
+  version: APP_VERSION,
   db: null,
   mode: local.get('mode') === 'demo' ? 'demo' : 'real',
-  data: { products: [], sales: [], expenses: [], prefs: { ...DEFAULT_PREFS } },
-  installPrompt: null,
+  data: { products: [], sales: [], expenses: [], prefs: { ...DEFAULT_PREFS }, schema: null },
+  env,
+  installer: new Installer(env),
+  persisted: null,
   registration: null,
   offerUpdate: null,
+  startNotice: null, // avviso mostrato una sola volta dopo un aggiornamento dei dati o un recupero
 
   go(path, { replace = false } = {}) {
     scrollPositions.set(renderedHash, window.scrollY);
@@ -89,7 +117,7 @@ const app = {
   },
 
   async switchMode(mode) {
-    const next = await openDatabase(mode === 'demo' ? DEMO_DB_NAME : DB_NAME);
+    const next = await openArchive(mode === 'demo' ? DEMO_DB_NAME : DB_NAME);
     this.db?.close();
     this.db = next;
     this.mode = mode;
@@ -106,15 +134,15 @@ const app = {
   async protectStorage() {
     try {
       if (navigator.storage?.persist && !(await navigator.storage.persisted())) await navigator.storage.persist();
+      if (navigator.storage?.persisted) this.persisted = await navigator.storage.persisted();
     } catch { /* non disponibile: resta il backup */ }
   },
 
-  promptInstall() {
-    const prompt = this.installPrompt;
-    if (!prompt) return;
-    this.installPrompt = null;
-    prompt.prompt();
-    prompt.userChoice?.finally(() => this.refresh());
+  // Installazione nativa: solo se il browser l'ha offerta. Lo stato mostrato dipende da ciò che il browser conferma davvero.
+  async promptInstall() {
+    const outcome = await this.installer.prompt();
+    if (outcome === 'non-disponibile') toast('Il browser non offre l’installazione guidata: segui i passaggi nelle Impostazioni.');
+    this.refresh();
   },
 
   async checkForUpdate() {
@@ -143,6 +171,7 @@ function parseHash() {
 }
 
 function render({ keepScroll = false } = {}) {
+  if (!viewHost) return; // l'app si sta ancora avviando: la prima schermata la disegna l'avvio
   const { path, query } = parseHash();
   const match = ROUTES.find((r) => r.pattern.test(path)) ?? ROUTES[0];
   const params = path.match(match.pattern)?.slice(1) ?? [];
@@ -165,6 +194,13 @@ function render({ keepScroll = false } = {}) {
   updateBanners();
   document.title = `${match.title} - STOKLY`;
   window.scrollTo(0, keepScroll ? scroll : 0);
+  // Cambio pagina: lo dice anche a chi usa VoiceOver e riporta il focus sul contenuto.
+  // All'apertura dell'app no: il primo Tab deve trovare «Vai al contenuto», che sta prima del contenuto.
+  if (!keepScroll && !firstRender) {
+    if (announcer) announcer.textContent = match.title;
+    viewHost.focus({ preventScroll: true });
+  }
+  firstRender = false;
 }
 
 function updateNavigation(match) {
@@ -207,8 +243,10 @@ function buildShell() {
       h('span', { class: 'tab-label' }, label))));
 
   bannerHost = h('div', { class: 'global-banners' });
-  viewHost = h('main', { id: 'view' });
-  document.getElementById('app').replaceChildren(sidebar, h('div', { class: 'main-col' }, bannerHost, viewHost), tabbar);
+  // tabindex -1: il contenuto può ricevere il focus quando si cambia pagina (tastiera e VoiceOver ripartono da lì).
+  viewHost = h('main', { id: 'view', tabindex: '-1' });
+  announcer = h('div', { class: 'sr-only', id: 'route-announcer', role: 'status', 'aria-live': 'polite' });
+  document.getElementById('app').replaceChildren(sidebar, h('div', { class: 'main-col' }, bannerHost, viewHost, announcer), tabbar);
 }
 
 function applyTheme() {
@@ -219,6 +257,11 @@ function applyTheme() {
 }
 
 function registerEvents() {
+  document.getElementById('skip-link')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    viewHost?.focus();
+  });
+
   document.addEventListener('click', (event) => {
     const link = event.target.closest?.('a[href^="#/"]');
     if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
@@ -260,22 +303,34 @@ function registerEvents() {
     location.reload();
   });
 
+  // Errori imprevisti: restano nel registro del browser (console) per chi ci aiuta, ma l'utente vede sempre un messaggio chiaro.
   window.addEventListener('unhandledrejection', (event) => {
     console.error(event.reason);
-    if (event.reason?.name === 'StorageError') showError(event.reason);
+    reportProblem(event.reason);
+  });
+  window.addEventListener('error', (event) => {
+    // Gli errori di altre origini (estensioni del browser) arrivano senza dettagli: non sono di STOKLY.
+    if (!event.filename || new URL(event.filename, location.href).origin !== location.origin) return;
+    console.error(event.error ?? event.message);
+    reportProblem(event.error);
   });
 }
 
-// Android e desktop: il browser avvisa quando l'app si può installare.
+// Il browser avvisa quando l'app si può installare (Chrome, Edge, Samsung Internet...). Su iPhone e su molti altri
+// browser questo evento non esiste: lì restano le istruzioni a mano.
 window.addEventListener('beforeinstallprompt', (event) => {
   event.preventDefault();
-  app.installPrompt = event;
-  const showsInstall = ['', '#/home', '#/impostazioni'].includes(location.hash);
-  if (viewHost?.firstChild && showsInstall && !document.querySelector('dialog[open]')) app.refresh();
+  app.installer.offer(event);
 });
+// Il browser conferma l'installazione: solo ora si può dire «installata».
 window.addEventListener('appinstalled', () => {
-  app.installPrompt = null;
-  toast('STOKLY è installata.', { type: 'success' });
+  app.installer.installed();
+  toast('Il browser ha installato STOKLY.', { type: 'success' });
+});
+// Home e Impostazioni mostrano lo stato dell'installazione: si aggiornano quando cambia.
+app.installer.subscribe(() => {
+  const showsInstall = ['', '#/home', '#/impostazioni'].includes(location.hash.split('?')[0]);
+  if (viewHost?.firstChild && showsInstall && !document.querySelector('dialog[open]')) app.refresh();
 });
 
 async function registerServiceWorker() {
@@ -294,7 +349,8 @@ async function registerServiceWorker() {
     if (updateRequested) location.reload();
   });
   try {
-    const registration = await navigator.serviceWorker.register('service-worker.js');
+    // updateViaCache: 'none' → il browser controlla sempre online service-worker.js e release.js (versione e file da conservare).
+    const registration = await navigator.serviceWorker.register('service-worker.js', { updateViaCache: 'none' });
     app.registration = registration;
     if (registration.waiting && navigator.serviceWorker.controller) app.offerUpdate(registration.waiting);
     registration.addEventListener('updatefound', () => {
@@ -308,13 +364,69 @@ async function registerServiceWorker() {
   }
 }
 
-function showStartError(error) {
+function showStartError(error, retry) {
   console.error(error);
+  const actions = [button('Riprova', { variant: 'primary', onClick: () => location.reload() })];
+  // La copia di sicurezza prima dell'aggiornamento dei dati non è riuscita: i dati non sono stati toccati.
+  // Si può proseguire senza copia solo con una conferma scritta.
+  if (error?.code === 'no-safety-copy' && retry) {
+    actions.push(button('Aggiorna i dati senza copia di sicurezza', {
+      variant: 'danger-quiet',
+      onClick: async () => {
+        const go = await confirmDialog({
+          title: 'Aggiornare senza copia di sicurezza?',
+          message: 'L’aggiornamento dei dati è un’operazione unica: o riesce tutta o non cambia nulla. Ma senza copia di sicurezza non potresti tornare ai dati di prima. Meglio fare prima un backup con STOKLY 1.0.0, se puoi.',
+          confirmLabel: 'Aggiorna lo stesso',
+          danger: true,
+          requireText: 'AGGIORNA',
+        });
+        if (go) retry();
+      },
+    }));
+  }
   document.getElementById('app').replaceChildren(h('div', { class: 'empty start-error' },
     h('h1', {}, 'STOKLY non riesce ad aprire i dati'),
-    h('p', {}, error?.message ?? 'Errore sconosciuto.'),
-    h('p', {}, 'Chiudi le altre schede di STOKLY e controlla di non essere in navigazione privata.'),
-    button('Riprova', { variant: 'primary', onClick: () => location.reload() })));
+    h('p', {}, userMessage(error)),
+    error?.code === 'no-safety-copy'
+      ? h('p', {}, 'I tuoi dati sono intatti: libera un po’ di spazio sul dispositivo e riprova.')
+      : h('p', {}, 'Chiudi le altre schede di STOKLY e controlla di non essere in navigazione privata.'),
+    h('div', { class: 'empty-actions' }, actions)));
+}
+
+// Dopo un ripristino interrotto (telefono spento, app chiusa): rimette i dati di prima e lo dice.
+async function recoverIfNeeded() {
+  if (app.mode !== 'real') return;
+  const recovery = await recoverInterruptedRestore(app.db);
+  if (!recovery) return;
+  if (recovery.recovered) {
+    await app.db.ensureSchema({ beforeMigrate: (database) => createSafetyCopy(database, 'migrazione', { includePhotos: false }) });
+    app.startNotice = {
+      title: 'Un ripristino si era interrotto',
+      body: 'Ho rimesso i dati com’erano prima. Se vuoi, rifai il ripristino dalle Impostazioni.',
+    };
+  } else {
+    app.startNotice = {
+      title: 'Un ripristino si era interrotto',
+      body: recovery.reason === 'senza-copia'
+        ? 'Il ripristino era stato avviato senza copia di sicurezza, quindi non posso rimettere i dati di prima. Controlla articoli e vendite e, se manca qualcosa, importa di nuovo il backup.'
+        : 'Non riesco a rimettere subito i dati di prima. La copia di sicurezza è ancora salvata: aprila da Impostazioni → Copie di sicurezza.',
+    };
+  }
+}
+
+async function openMain({ withSafetyCopy = true } = {}) {
+  const name = app.mode === 'demo' ? DEMO_DB_NAME : DB_NAME;
+  app.db = withSafetyCopy ? await openArchive(name) : await openDatabase(name);
+  await recoverIfNeeded();
+  await app.reload();
+}
+
+// Messaggio comprensibile per un errore imprevisto: mai testo tecnico, e i dati restano al sicuro.
+let lastProblemAt = 0;
+function reportProblem(reason) {
+  if (Date.now() - lastProblemAt < 5000) return;
+  lastProblemAt = Date.now();
+  toast(userMessage(reason), { type: 'error' });
 }
 
 async function start() {
@@ -323,18 +435,31 @@ async function start() {
   registerEvents();
   history.scrollRestoration = 'manual';
   try {
-    app.db = await openDatabase(app.mode === 'demo' ? DEMO_DB_NAME : DB_NAME);
-    await app.reload();
+    await openMain();
   } catch (error) {
-    showStartError(error);
+    showStartError(error, async () => {
+      try {
+        await openMain({ withSafetyCopy: false });
+        finishStart();
+      } catch (second) { showStartError(second); }
+    });
     registerServiceWorker();
     return;
   }
+  finishStart();
+}
+
+function finishStart() {
   buildShell();
   historyIndex = history.state?.index ?? 0;
   history.replaceState({ index: historyIndex }, '', location.hash || '#/home');
   render();
   registerServiceWorker();
+  if (app.startNotice) {
+    const notice = app.startNotice;
+    app.startNotice = null;
+    openDialog({ title: notice.title, body: [h('p', {}, notice.body)], actions: [{ label: 'Ho capito', value: true, variant: 'primary' }] });
+  }
 }
 
 start();

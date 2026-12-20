@@ -1,12 +1,12 @@
 // STOKLY — Crea annuncio, Calcolatore, Assistente prezzi e Assistente foto.
 
 import {
-  CATEGORIES, CONDITIONS, MARKETPLACES, discountedPrice, formatMoney, formatPercent, priceForProfit,
+  CATEGORIES, CONDITIONS, MARKETPLACES, centsToInput, discountedPrice, formatMoney, formatPercent, priceForProfit,
   profitBreakdown, commissionFor, recommendedPrice,
 } from './core.js';
 import { LISTING_STYLES, TITLE_LIMITS, generateListing } from './listing.js';
 import {
-  breakdownRows, button, confirmDialog, copyWithFeedback, formRow, h, icon, linkButton, local, moneyField,
+  banner, breakdownRows, button, confirmDialog, copyWithFeedback, formRow, h, icon, linkButton, local, moneyField,
   pageHeader, percentField, receipt, section, segmented, selectField, showError, statGrid, switchField,
   textField, textareaField, toast, tone,
 } from './ui.js';
@@ -22,9 +22,15 @@ const productOptions = (products, placeholder) => [
 /* Crea annuncio                                                       */
 /* ------------------------------------------------------------------ */
 
+const LISTING_TEXT_KEYS = ['name', 'brand', 'category', 'condition', 'size', 'color', 'defects', 'features', 'keywords'];
+/** Vero se nella bozza c'è qualcosa scritto a mano o già generato: solo allora serve una conferma prima di sostituirla. */
+const hasListingContent = (state) => Boolean(state?.output)
+  || LISTING_TEXT_KEYS.some((key) => String(state?.input?.[key] ?? '').trim() !== '');
+
 export function listingView({ app, query }) {
   const { products, prefs } = app.data;
   const draftKey = `draft:listing:${app.mode}`;
+  const previousKey = `${draftKey}:previous`; // bozza messa da parte quando si apre l'annuncio di un articolo
 
   const blank = () => ({
     productId: '', variant: 0, edited: false, output: null, source: '', usedMarketplace: '',
@@ -48,6 +54,8 @@ export function listingView({ app, query }) {
   let state = saved?.input ? { ...blank(), ...saved, input: { ...blank().input, ...saved.input } } : blank();
   const requested = products.find((p) => p.id === query.get('articolo'));
   if (requested && state.productId !== requested.id) {
+    // Si arriva da un articolo: la bozza che c'era non va persa in silenzio, resta da parte e si può riprendere.
+    if (hasListingContent(state)) local.set(previousKey, state);
     state = fromProduct(requested);
     local.set(draftKey, state);
   }
@@ -207,11 +215,49 @@ export function listingView({ app, query }) {
     label: 'Parti da un articolo', name: 'product', value: state.productId,
     options: productOptions(products, 'Nessuno, inserisco a mano'),
   });
-  picker.input.addEventListener('change', () => {
+  picker.input.addEventListener('change', async () => {
     const product = products.find((p) => p.id === picker.value);
-    local.set(draftKey, product ? fromProduct(product) : { ...state, productId: '' });
+    const current = { ...state, input: readInput() };
+    // Partire da un altro articolo sostituisce quello che c'è nel modulo: prima si chiede.
+    if (product && product.id !== state.productId && hasListingContent(current) && !(await confirmDialog({
+      title: 'Cambiare articolo?',
+      message: 'Quello che hai scritto e il testo già generato vengono sostituiti con i dati dell’articolo scelto.',
+      confirmLabel: 'Cambia articolo',
+    }))) {
+      picker.value = state.productId;
+      return;
+    }
+    local.set(draftKey, product ? fromProduct(product) : { ...current, productId: '' });
     app.go(product ? `/annuncio?articolo=${product.id}` : '/annuncio', { replace: true });
   });
+
+  // Bozza messa da parte quando si è aperto l'annuncio di un articolo: la si può riprendere (le due si scambiano, nulla si perde).
+  const previous = local.get(previousKey);
+  const aside = previous?.input && hasListingContent(previous)
+    ? banner({
+      title: 'C’è un’altra bozza messa da parte',
+      text: `${previous.input.name ? `«${previous.input.name}»: ` : ''}è una bozza di annuncio che avevi iniziato. Non è stata cancellata: puoi riprenderla.`,
+      actions: [
+        button('Riprendila', {
+          small: true,
+          onClick: () => {
+            local.set(previousKey, { ...state, input: readInput() }); // quella di adesso passa da parte, al suo posto
+            local.set(draftKey, previous);
+            app.go('/annuncio', { replace: true });
+          },
+        }),
+        button('Eliminala', {
+          small: true,
+          variant: 'danger-quiet',
+          onClick: async () => {
+            if (!(await confirmDialog({ title: 'Eliminare la bozza messa da parte?', message: 'Non si può annullare.', confirmLabel: 'Elimina', danger: true }))) return;
+            local.remove(previousKey);
+            app.refresh();
+          },
+        }),
+      ],
+    })
+    : null;
 
   const form = h('form', {
     class: 'form', novalidate: true,
@@ -237,9 +283,19 @@ export function listingView({ app, query }) {
       title: 'Crea annuncio',
       actions: [button('Svuota', {
         small: true,
-        onClick: () => { local.remove(draftKey); app.go('/annuncio', { replace: true }); },
+        onClick: async () => {
+          if (hasListingContent({ ...state, input: readInput() }) && !(await confirmDialog({
+            title: 'Svuotare il modulo?',
+            message: 'Quello che hai scritto e il testo generato vengono cancellati.',
+            confirmLabel: 'Svuota',
+            danger: true,
+          }))) return;
+          local.remove(draftKey);
+          app.go('/annuncio', { replace: true });
+        },
       })],
     }),
+    aside,
     h('div', { class: 'columns' }, h('div', { class: 'column' }, form), h('div', { class: 'column' }, results)));
 }
 
@@ -329,10 +385,9 @@ export function calculatorView({ app, query }) {
   picker.input.addEventListener('change', () => {
     const product = products.find((p) => p.id === picker.value);
     if (!product) return;
-    const text = (cents) => (cents === null || cents === undefined ? '' : (cents / 100).toFixed(2).replace('.', ','));
-    fields.purchase.value = text(product.purchasePriceCents);
-    fields.buyFees.value = text(product.purchaseFeesCents || null);
-    fields.sale.value = text(product.expectedPriceCents);
+    fields.purchase.value = centsToInput(product.purchasePriceCents);
+    fields.buyFees.value = centsToInput(product.purchaseFeesCents || null);
+    fields.sale.value = centsToInput(product.expectedPriceCents);
     update();
   });
 
@@ -440,8 +495,8 @@ export function priceView({ app, query }) {
   picker.input.addEventListener('change', () => {
     const product = products.find((p) => p.id === picker.value);
     if (!product) return;
-    fields.purchase.value = (product.purchasePriceCents / 100).toFixed(2).replace('.', ',');
-    fields.expenses.value = product.purchaseFeesCents ? (product.purchaseFeesCents / 100).toFixed(2).replace('.', ',') : '';
+    fields.purchase.value = centsToInput(product.purchasePriceCents);
+    fields.expenses.value = centsToInput(product.purchaseFeesCents || null);
     update();
   });
 
@@ -552,14 +607,18 @@ const BY_CATEGORY = [
 ];
 
 export function photoView({ app }) {
-  const done = new Set(local.get('photoChecklist', []));
+  // Le spunte si salvano con il testo della voce, non con la posizione: se l'elenco cambia in una versione futura
+  // non finiscono sulla voce sbagliata. La 1.0.0 salvava la posizione (un numero): qui si converte.
+  const done = new Set(local.get('photoChecklist', [])
+    .map((saved) => (typeof saved === 'number' ? CHECKLIST[saved] : saved))
+    .filter((saved) => CHECKLIST.includes(saved)));
   const progress = h('p', { class: 'muted', role: 'status' });
   const updateProgress = () => { progress.textContent = `${done.size} di ${CHECKLIST.length} fatti`; };
-  const boxes = CHECKLIST.map((text, i) => h('input', {
-    type: 'checkbox', checked: done.has(i),
+  const boxes = CHECKLIST.map((text) => h('input', {
+    type: 'checkbox', checked: done.has(text),
     onChange: (event) => {
-      if (event.target.checked) done.add(i);
-      else done.delete(i);
+      if (event.target.checked) done.add(text);
+      else done.delete(text);
       local.set('photoChecklist', [...done]);
       updateProgress();
     },

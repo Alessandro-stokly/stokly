@@ -3,7 +3,8 @@
 // createTextNode. In tutta l'app non si usa mai innerHTML.
 
 import {
-  STATUSES, centsToInput, currencySymbol, formatMoney, labelOf, parseMoney, parsePercent, percentToInput,
+  STATUSES, centsToInput, currencySymbol, formatMoney, formatNumber, labelOf, parseMoney, parsePercent, percentToInput,
+  userMessage,
 } from './core.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -58,6 +59,8 @@ const ICONS = {
   calculator: 'M6 3h12a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM8 7h8M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 16h.01M12 16h.01M15.5 16h.01',
   tag: 'M4 4h8.5l7.5 7.5-8.5 8.5L4 12.5zM8.5 8.5h.01',
   camera: 'M3 8h4l2-3h6l2 3h4v12H3zM15.5 13.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0z',
+  trend: 'M3 17l6-6 4 4 8-8M15 7h6v6',
+  dashboard: 'M4 4h7v9H4zM13 4h7v5h-7zM13 11h7v9h-7zM4 15h7v5H4z',
   chart: 'M5 20v-8M12 20V5M19 20v-5M3 20.5h18',
   sliders: 'M4 7h9M17 7h3M13 7a2 2 0 1 0 4 0 2 2 0 0 0-4 0zM4 17h3M11 17h9M7 17a2 2 0 1 0 4 0 2 2 0 0 0-4 0z',
   wallet: 'M4 6h13v3M4 6v13h16V9H4.5A2 2 0 0 1 4 6zM16 14h.01',
@@ -353,21 +356,45 @@ export const formRow = (...fields) => h('div', { class: 'form-row' }, fields.map
 /* Finestre di dialogo e avvisi                                        */
 /* ------------------------------------------------------------------ */
 
+let dialogCounter = 0;
+
+// Apre la finestra: con showModal() il resto della pagina resta bloccato e la tastiera non esce dalla finestra.
+// Dove <dialog> non esiste (Safari prima della 15.4) la finestra si apre comunque, senza sfondo bloccato.
+function showDialog(dialog) {
+  if (typeof dialog.showModal === 'function') {
+    dialog.showModal();
+  } else {
+    dialog.classList.add('dialog-fallback');
+    dialog.setAttribute('open', '');
+  }
+}
+
+function closeDialog(dialog) {
+  try {
+    if (typeof dialog.close === 'function') dialog.close();
+  } catch { /* già chiusa */ }
+  dialog.remove();
+}
+
 export function openDialog({ title, body, actions, onOpen }) {
   return new Promise((resolve) => {
     let settled = false;
     let dialog = null;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogCounter += 1;
+    const titleId = `dialog-title-${dialogCounter}`;
+    const bodyId = `dialog-body-${dialogCounter}`;
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      dialog.close();
-      dialog.remove();
+      closeDialog(dialog);
+      if (opener?.isConnected) opener.focus({ preventScroll: true }); // la tastiera riprende da dove era
       resolve(value);
     };
-    dialog = h('dialog', { class: 'dialog' },
+    dialog = h('dialog', { class: 'dialog', 'aria-labelledby': titleId, 'aria-describedby': bodyId },
       h('div', { class: 'dialog-panel' },
-        h('h2', {}, title),
-        h('div', { class: 'dialog-body' }, body),
+        h('h2', { id: titleId }, title),
+        h('div', { class: 'dialog-body', id: bodyId }, body),
         h('div', { class: 'dialog-actions' }, actions.map((action) => h('button', {
           type: 'button',
           class: `btn btn-${action.variant ?? 'secondary'}`,
@@ -379,9 +406,40 @@ export function openDialog({ title, body, actions, onOpen }) {
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); finish(null); });
     dialog.addEventListener('click', (event) => { if (event.target === dialog) finish(null); });
     document.body.append(dialog);
-    dialog.showModal();
+    showDialog(dialog);
     onOpen?.(dialog);
   });
+}
+
+/**
+ * Finestra di avanzamento per operazioni lunghe (backup, ripristino): non si chiude con «Esc» né toccando fuori.
+ * update(testo, frazione) cambia il messaggio (frazione 0–1; senza frazione la barra è «indeterminata»).
+ */
+export function progressDialog({ title, text = '' }) {
+  dialogCounter += 1;
+  const titleId = `dialog-title-${dialogCounter}`;
+  const status = h('p', { class: 'progress-text', role: 'status', 'aria-live': 'polite' }, text);
+  const bar = h('progress', { class: 'progress-bar', max: 100, 'aria-label': title });
+  const dialog = h('dialog', { class: 'dialog', 'aria-labelledby': titleId },
+    h('div', { class: 'dialog-panel' },
+      h('h2', { id: titleId }, title),
+      h('div', { class: 'dialog-body' }, status, bar,
+        h('p', { class: 'muted' }, 'Non chiudere STOKLY e non cambiare app finché non finisce.'))));
+  dialog.addEventListener('cancel', (event) => event.preventDefault());
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  document.body.append(dialog);
+  showDialog(dialog);
+  return {
+    update(message, fraction = null) {
+      if (message) status.textContent = message;
+      if (fraction === null) bar.removeAttribute('value');
+      else bar.value = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+    },
+    close() {
+      closeDialog(dialog);
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+    },
+  };
 }
 
 export async function confirmDialog({ title, message, confirmLabel = 'Conferma', cancelLabel = 'Annulla', danger = false, requireText }) {
@@ -421,7 +479,35 @@ export function toast(message, { type = 'info', actionLabel, onAction, duration 
   return el;
 }
 
-export const showError = (error) => toast(error?.message || 'Qualcosa è andato storto.', { type: 'error' });
+// All'utente solo frasi scritte per lui (vedi UserError in core.js); il dettaglio tecnico resta nella console.
+export function showError(error) {
+  if (error?.userFacing !== true || error.cause) console.error(error?.cause ?? error);
+  toast(userMessage(error), { type: 'error' });
+}
+
+/**
+ * Salvataggio di un modulo, una volta sola alla volta: tiene spento il pulsante mentre lavora, mostra l'errore
+ * se qualcosa va storto e riaccende il pulsante alla fine. Un secondo tocco durante il salvataggio non fa nulla.
+ */
+export function singleFlight(submitButton) {
+  let busy = false;
+  return {
+    get busy() { return busy; },
+    async run(work) {
+      if (busy) return;
+      busy = true;
+      submitButton.disabled = true;
+      try {
+        await work();
+      } catch (error) {
+        showError(error);
+      } finally {
+        busy = false;
+        submitButton.disabled = false;
+      }
+    },
+  };
+}
 
 /* ------------------------------------------------------------------ */
 /* Appunti e file                                                      */
@@ -434,7 +520,7 @@ export async function copyText(text) {
       return true;
     }
   } catch { /* si prova il metodo di riserva */ }
-  const area = h('textarea', { class: 'sr-only', readOnly: true, value: text });
+  const area = h('textarea', { class: 'sr-only', readOnly: true, value: text, tabindex: '-1', 'aria-hidden': 'true' });
   document.body.append(area);
   area.focus();
   area.select();
@@ -451,8 +537,11 @@ export async function copyWithFeedback(text, what) {
   else toast('Copia non riuscita: seleziona il testo e copialo a mano.', { type: 'error' });
 }
 
+// Un solo formattatore per i numeri con al massimo un decimale (dimensioni dei file, assi dei grafici).
+const oneDecimal = new Intl.NumberFormat('it-IT', { maximumFractionDigits: 1 });
+const format = (n) => oneDecimal.format(n);
+
 export function formatSize(bytes) {
-  const format = (n) => new Intl.NumberFormat('it-IT', { maximumFractionDigits: 1 }).format(n);
   if (bytes < 1024) return `${bytes} byte`;
   if (bytes < 1024 ** 2) return `${format(bytes / 1024)} KB`;
   if (bytes < 1024 ** 3) return `${format(bytes / 1024 ** 2)} MB`;
@@ -510,7 +599,7 @@ export async function offerFile({ name, type, content }) {
 export function pickFile(accept) {
   return new Promise((resolve) => {
     document.querySelector('input[data-picker]')?.remove();
-    const input = h('input', { type: 'file', accept, class: 'sr-only', 'data-picker': true, tabindex: '-1' });
+    const input = h('input', { type: 'file', accept, class: 'sr-only', 'data-picker': true, tabindex: '-1', 'aria-hidden': 'true' });
     const finish = () => { resolve(input.files?.[0] ?? null); input.remove(); };
     input.addEventListener('change', finish);
     input.addEventListener('cancel', finish);
@@ -532,13 +621,20 @@ function niceStep(value) {
 
 function axisLabel(cents, currency) {
   const units = cents / 100;
-  const format = (n) => new Intl.NumberFormat('it-IT', { maximumFractionDigits: 1 }).format(n);
   const text = Math.abs(units) >= 1000 ? `${format(units / 1000)}k` : format(units);
   return `${text.replace('-', '−')} ${currencySymbol(currency)}`;
 }
 
-// Grafico a barre mensile. data: [{ label, longLabel, cents, muted }]
-export function barChart({ data, currency, title, column, neutral = false }) {
+let chartCounter = 0;
+
+// Grafico a barre mensile. data: [{ label, longLabel, cents, muted, forecast, low, high }]
+//  unit 'money' (default): cents sono centesimi; unit 'count': cents è un numero intero (es. numero di vendite).
+//  forecast: barra tratteggiata (valore previsto, non reale); low/high: intervallo mostrato come linea verticale.
+export function barChart({ data, currency, title, column, neutral = false, unit = 'money' }) {
+  const counts = unit === 'count';
+  const fmt = (value) => (counts ? formatNumber(value) : formatMoney(value, currency));
+  chartCounter += 1;
+  const hatchId = `hatch-${chartCounter}`;
   const HEIGHT = 180;
   const TOP = 12;
   const BOTTOM = 24;
@@ -547,16 +643,16 @@ export function barChart({ data, currency, title, column, neutral = false }) {
   let width = 0;
 
   const draw = () => {
-    const values = data.map((d) => d.cents);
+    const values = data.flatMap((d) => [d.cents, d.low, d.high]).filter((v) => v !== undefined && v !== null);
     let max = Math.max(0, ...values);
     const min = Math.min(0, ...values);
-    if (max === 0 && min === 0) max = 10_000;
-    const step = Math.max(100, niceStep((max - min) / 3));
+    if (max === 0 && min === 0) max = counts ? 4 : 10_000;
+    const step = Math.max(counts ? 1 : 100, niceStep((max - min) / 3));
     const top = Math.ceil(max / step) * step;
     const bottom = Math.floor(min / step) * step;
     const ticks = [];
     for (let v = bottom; v <= top + step / 2; v += step) ticks.push(Math.round(v));
-    const labels = ticks.map((v) => axisLabel(v, currency));
+    const labels = ticks.map((v) => (counts ? String(v) : axisLabel(v, currency)));
     const left = Math.min(70, Math.max(...labels.map((l) => l.length)) * 6.2 + 8);
     const slot = (width - left) / data.length;
     const barWidth = Math.max(3, Math.min(24, slot * 0.62));
@@ -564,6 +660,10 @@ export function barChart({ data, currency, title, column, neutral = false }) {
     const every = slot < 20 ? 4 : slot < 30 ? 2 : 1;
 
     const svg = s('svg', { width, height: HEIGHT, viewBox: `0 0 ${width} ${HEIGHT}`, role: 'group', 'aria-label': title });
+    // Tratteggio per i valori previsti: si distinguono dai dati reali anche senza colori.
+    const hatch = s('pattern', { id: hatchId, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
+    hatch.append(s('line', { x1: 0, y1: 0, x2: 0, y2: 6, class: 'hatch-line' }));
+    svg.append(s('defs', {}, hatch));
     ticks.forEach((v, i) => {
       svg.append(s('line', { x1: left, x2: width, y1: y(v), y2: y(v), class: v === 0 ? 'axis' : 'grid' }));
       const text = s('text', { x: left - 6, y: y(v) + 3.5, 'text-anchor': 'end' });
@@ -583,8 +683,14 @@ export function barChart({ data, currency, title, column, neutral = false }) {
         const tipY = zero + sign * size;
         const path = `M${x} ${zero}V${tipY - sign * r}Q${x} ${tipY} ${x + r} ${tipY}H${x + barWidth - r}`
           + `Q${x + barWidth} ${tipY} ${x + barWidth} ${tipY - sign * r}V${zero}Z`;
-        const kind = neutral ? 'bar-neutral' : d.cents > 0 ? 'bar-pos' : 'bar-neg';
-        svg.append(s('path', { d: path, class: `bar ${kind}${d.muted ? ' bar-muted' : ''}` }));
+        const kind = neutral || d.forecast ? 'bar-neutral' : d.cents > 0 ? 'bar-pos' : 'bar-neg';
+        const bar = s('path', { d: path, class: `bar ${kind}${d.muted ? ' bar-muted' : ''}${d.forecast ? ' bar-forecast' : ''}` });
+        if (d.forecast) bar.style.fill = `url(#${hatchId})`; // lo stile diretto vince sul colore del foglio di stile
+        svg.append(bar);
+      }
+      if (d.low !== undefined && d.high !== undefined) {
+        // Intervallo osservato: linea con due tacche, dal valore più basso al più alto.
+        svg.append(s('path', { d: `M${center} ${y(d.low)}V${y(d.high)}M${center - 4} ${y(d.low)}H${center + 4}M${center - 4} ${y(d.high)}H${center + 4}`, class: 'range-line' }));
       }
       if ((data.length - 1 - i) % every === 0) {
         const text = s('text', { x: center, y: HEIGHT - 7, 'text-anchor': 'middle' });
@@ -593,10 +699,13 @@ export function barChart({ data, currency, title, column, neutral = false }) {
       }
       const hit = s('rect', {
         x: left + slot * i, y: 0, width: slot, height: HEIGHT, class: 'hit', tabindex: 0,
-        role: 'img', 'aria-label': `${d.longLabel}: ${formatMoney(d.cents, currency)}`,
+        role: 'img', 'aria-label': `${d.longLabel}${d.forecast ? ' (previsione)' : ''}: ${fmt(d.cents)}${d.low !== undefined ? `, da ${fmt(d.low)} a ${fmt(d.high)}` : ''}`,
       });
       const show = () => {
-        tip.replaceChildren(h('strong', {}, formatMoney(d.cents, currency)), h('span', {}, d.longLabel));
+        tip.replaceChildren(
+          h('strong', {}, fmt(d.cents)),
+          h('span', {}, d.forecast ? `${d.longLabel} (previsione)` : d.longLabel),
+          d.low !== undefined ? h('span', {}, `Da ${fmt(d.low)} a ${fmt(d.high)}`) : null);
         tip.hidden = false;
         tip.style.left = `${Math.min(width - tip.offsetWidth, Math.max(0, center - tip.offsetWidth / 2))}px`;
         tip.style.top = `${Math.max(0, Math.min(zero, end) - tip.offsetHeight - 6)}px`;
@@ -629,7 +738,7 @@ export function barChart({ data, currency, title, column, neutral = false }) {
         h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Mese'), h('th', { scope: 'col' }, column))),
         h('tbody', {}, data.map((d) => h('tr', {},
           h('th', { scope: 'row' }, d.longLabel),
-          h('td', {}, formatMoney(d.cents, currency))))))));
+          h('td', {}, `${fmt(d.cents)}${d.forecast ? ' (previsione)' : ''}`)))))));
 }
 
 export function rankingList(items, currency) {
